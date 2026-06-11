@@ -31,10 +31,10 @@ jobs:
             exit 0
           fi
           OFFSET=$(TZ=Europe/Berlin date +%z)
-          if [[ "$OFFSET" == "+0200" && "${{ inputs.cron_schedule }}" == "50 7 * * 4" ]]; then
+          if [[ "$OFFSET" == "+0200" && "${{ inputs.cron_schedule }}" == "50 6 * * 4" ]]; then
             echo "::notice::Summer time active — skipping winter cron"
             echo "skip=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$OFFSET" == "+0100" && "${{ inputs.cron_schedule }}" == "50 6 * * 4" ]]; then
+          elif [[ "$OFFSET" == "+0100" && "${{ inputs.cron_schedule }}" == "50 5 * * 4" ]]; then
             echo "::notice::Winter time active — skipping summer cron"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
