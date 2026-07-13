@@ -52,14 +52,20 @@ runs:
           missing_owner_polls=0
           while true; do
             if mkdir "${LOCK}" 2>/dev/null; then
-              # We own the lock — write owner metadata
+              # We own the lock — write owner metadata atomically.
+              # Using a temp file in the same directory (same filesystem) so that
+              # mv is an atomic rename. A reader therefore sees either no owner file
+              # (handled by the missing_owner_polls grace) or a fully-written file —
+              # never a half-written one with an empty timestamp= line.
+              TMP_OWNER="${LOCK}/.owner.tmp"
               printf 'GITHUB_REPOSITORY=%s\nGITHUB_RUN_ID=%s\nrun_url=%s/actions/runs/%s\ntimestamp=%s\n' \
                 "${GITHUB_REPOSITORY}" \
                 "${GITHUB_RUN_ID}" \
                 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
                 "${GITHUB_RUN_ID}" \
                 "$(date +%s)" \
-                > "${OWNER_FILE}"
+                > "${TMP_OWNER}"
+              mv -f "${TMP_OWNER}" "${OWNER_FILE}"
               echo "Acquired KMM build lock (run ${GITHUB_RUN_ID})"
               break
             else
