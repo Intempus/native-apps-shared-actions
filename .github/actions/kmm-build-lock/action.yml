@@ -45,6 +45,11 @@ runs:
 
         if [[ "${MODE}" == "acquire" ]]; then
           echo "Attempting to acquire KMM build lock at: ${LOCK}"
+          # Counter for consecutive polls that saw the lock dir present but owner file absent.
+          # The mkdir→write gap is sub-millisecond for a live holder, so if the owner file has
+          # been missing across 2 consecutive polls (~30s with default poll-seconds=15) the lock
+          # is genuinely abandoned/corrupt and safe to steal.
+          missing_owner_polls=0
           while true; do
             if mkdir "${LOCK}" 2>/dev/null; then
               # We own the lock — write owner metadata
@@ -67,29 +72,43 @@ runs:
                 LOCK_REPO=$(grep '^GITHUB_REPOSITORY=' "${OWNER_FILE}" 2>/dev/null | cut -d= -f2)
                 LOCK_RUN=$(grep '^GITHUB_RUN_ID=' "${OWNER_FILE}" 2>/dev/null | cut -d= -f2)
                 LOCK_URL=$(grep '^run_url=' "${OWNER_FILE}" 2>/dev/null | cut -d= -f2)
-              else
-                # Missing or corrupt owner file — treat as stale
-                LOCK_TS=""
-                LOCK_REPO="unknown"
-                LOCK_RUN="unknown"
-                LOCK_URL="unknown"
-              fi
 
-              if [[ -z "${LOCK_TS}" ]]; then
-                AGE_SECONDS=$(( STALE_SECONDS + 1 ))  # force stale
-              else
-                AGE_SECONDS=$(( NOW - LOCK_TS ))
-              fi
+                # Owner file is present — reset the missing-owner counter and use timestamp-based logic
+                missing_owner_polls=0
 
-              if (( AGE_SECONDS > STALE_SECONDS )); then
-                AGE_MIN=$(( AGE_SECONDS / 60 ))
-                echo "::warning::KMM build lock is stale (age ${AGE_MIN}m > ${STALE_MINUTES}m), stealing from ${LOCK_REPO}#${LOCK_RUN}"
-                rm -rf "${LOCK}"
-                # Loop back to retry the acquire immediately
-                continue
+                if [[ -z "${LOCK_TS}" ]]; then
+                  # Owner file present but no parseable timestamp — treat as corrupt/stale
+                  AGE_SECONDS=$(( STALE_SECONDS + 1 ))
+                else
+                  AGE_SECONDS=$(( NOW - LOCK_TS ))
+                fi
+
+                if (( AGE_SECONDS > STALE_SECONDS )); then
+                  AGE_MIN=$(( AGE_SECONDS / 60 ))
+                  echo "::warning::KMM build lock is stale (age ${AGE_MIN}m > ${STALE_MINUTES}m), stealing from ${LOCK_REPO}#${LOCK_RUN}"
+                  rm -rf "${LOCK}"
+                  # Loop back to retry the acquire immediately
+                  continue
+                else
+                  echo "Waiting for KMM build lock held by ${LOCK_REPO}#${LOCK_RUN} (${LOCK_URL}) — sleeping ${POLL_SECONDS}s …"
+                  sleep "${POLL_SECONDS}"
+                fi
               else
-                echo "Waiting for KMM build lock held by ${LOCK_REPO}#${LOCK_RUN} (${LOCK_URL}) — sleeping ${POLL_SECONDS}s …"
-                sleep "${POLL_SECONDS}"
+                # Owner file absent — could be the sub-millisecond mkdir→write gap of a fresh
+                # legitimate holder. Do NOT steal immediately. Wait up to 2 polls before treating
+                # the lock as abandoned (a live holder writes the file in <1ms, so 2 full poll
+                # intervals absent means it is genuinely crashed/corrupt).
+                missing_owner_polls=$(( missing_owner_polls + 1 ))
+                if (( missing_owner_polls < 2 )); then
+                  echo "Lock dir present but owner file not yet written — waiting (poll ${missing_owner_polls}) — sleeping ${POLL_SECONDS}s …"
+                  sleep "${POLL_SECONDS}"
+                else
+                  echo "::warning::KMM build lock dir present but owner file absent after ${missing_owner_polls} polls — treating as abandoned/corrupt, stealing"
+                  rm -rf "${LOCK}"
+                  missing_owner_polls=0
+                  # Loop back to retry the acquire immediately
+                  continue
+                fi
               fi
             fi
           done
