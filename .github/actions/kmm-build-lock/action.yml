@@ -1,0 +1,142 @@
+name: 'KMM Build Lock'
+description: >
+  Filesystem mutex that serializes KMM-touching release builds across all repos on the same
+  self-hosted runner. GitHub Actions concurrency groups are repo-scoped and cannot prevent
+  simultaneous Android + iOS releases from clobbering the shared KMM checkout. This action
+  uses an atomic mkdir on the runner filesystem as a host-level lock.
+
+inputs:
+  mode:
+    description: '"acquire" to wait for and take the lock, "release" to free it.'
+    required: true
+  lock-path:
+    description: 'Path on the runner filesystem used as the lock directory.'
+    required: false
+    default: '$HOME/projects/intempus/.kmm-release.lock'
+  stale-minutes:
+    description: >
+      A lock older than this many minutes is treated as abandoned (crashed runner) and
+      stolen. The default (200) covers most callers, but callers whose job timeout exceeds
+      the default MUST pass an explicit override set just above their timeout. The longest
+      current caller is iOS release.yml (timeout-minutes: 360), which passes stale-minutes:
+      '370'. Failing to override means a legitimately long build has its lock stolen mid-run.
+    required: false
+    default: '200'
+  poll-seconds:
+    description: 'Seconds to wait between acquire attempts while the lock is held.'
+    required: false
+    default: '15'
+
+runs:
+  using: composite
+  steps:
+    - name: ${{ inputs.mode == 'acquire' && 'Acquire KMM build lock' || 'Release KMM build lock' }}
+      shell: bash
+      env:
+        LOCK: ${{ inputs.lock-path }}
+        STALE_MINUTES: ${{ inputs.stale-minutes }}
+        POLL_SECONDS: ${{ inputs.poll-seconds }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        set -uo pipefail
+        # Note: intentionally NOT using set -e in the acquire loop — mkdir failing is expected
+        # when the lock is held and must not abort the script.
+
+        # Expand shell variables (e.g. $HOME) that are passed literally from the Actions input.
+        LOCK=$(eval echo "${LOCK}")
+        OWNER_FILE="${LOCK}/owner"
+
+        if [[ "${MODE}" == "acquire" ]]; then
+          echo "Attempting to acquire KMM build lock at: ${LOCK}"
+          # Counter for consecutive polls that saw the lock dir present but owner file absent.
+          # The mkdir→write gap is sub-millisecond for a live holder, so if the owner file has
+          # been missing across 2 consecutive polls (~30s with default poll-seconds=15) the lock
+          # is genuinely abandoned/corrupt and safe to steal.
+          missing_owner_polls=0
+          while true; do
+            if mkdir "${LOCK}" 2>/dev/null; then
+              # We own the lock — write owner metadata atomically.
+              # Using a temp file in the same directory (same filesystem) so that
+              # mv is an atomic rename. A reader therefore sees either no owner file
+              # (handled by the missing_owner_polls grace) or a fully-written file —
+              # never a half-written one with an empty timestamp= line.
+              TMP_OWNER="${LOCK}/.owner.tmp"
+              printf 'GITHUB_REPOSITORY=%s\nGITHUB_RUN_ID=%s\nrun_url=%s/actions/runs/%s\ntimestamp=%s\n' \
+                "${GITHUB_REPOSITORY}" \
+                "${GITHUB_RUN_ID}" \
+                "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+                "${GITHUB_RUN_ID}" \
+                "$(date +%s)" \
+                > "${TMP_OWNER}"
+              mv -f "${TMP_OWNER}" "${OWNER_FILE}"
+              echo "Acquired KMM build lock (run ${GITHUB_RUN_ID})"
+              break
+            else
+              # Lock exists — check if it is stale
+              NOW=$(date +%s)
+              STALE_SECONDS=$(( STALE_MINUTES * 60 ))
+
+              if [[ -f "${OWNER_FILE}" ]]; then
+                LOCK_TS=$(grep '^timestamp=' "${OWNER_FILE}" 2>/dev/null | cut -d= -f2)
+                LOCK_REPO=$(grep '^GITHUB_REPOSITORY=' "${OWNER_FILE}" 2>/dev/null | cut -d= -f2)
+                LOCK_RUN=$(grep '^GITHUB_RUN_ID=' "${OWNER_FILE}" 2>/dev/null | cut -d= -f2)
+                LOCK_URL=$(grep '^run_url=' "${OWNER_FILE}" 2>/dev/null | cut -d= -f2)
+
+                # Owner file is present — reset the missing-owner counter and use timestamp-based logic
+                missing_owner_polls=0
+
+                if [[ -z "${LOCK_TS}" ]]; then
+                  # Owner file present but no parseable timestamp — treat as corrupt/stale
+                  AGE_SECONDS=$(( STALE_SECONDS + 1 ))
+                else
+                  AGE_SECONDS=$(( NOW - LOCK_TS ))
+                fi
+
+                if (( AGE_SECONDS > STALE_SECONDS )); then
+                  AGE_MIN=$(( AGE_SECONDS / 60 ))
+                  echo "::warning::KMM build lock is stale (age ${AGE_MIN}m > ${STALE_MINUTES}m), stealing from ${LOCK_REPO}#${LOCK_RUN}"
+                  rm -rf "${LOCK}"
+                  # Loop back to retry the acquire immediately
+                  continue
+                else
+                  echo "Waiting for KMM build lock held by ${LOCK_REPO}#${LOCK_RUN} (${LOCK_URL}) — sleeping ${POLL_SECONDS}s …"
+                  sleep "${POLL_SECONDS}"
+                fi
+              else
+                # Owner file absent — could be the sub-millisecond mkdir→write gap of a fresh
+                # legitimate holder. Do NOT steal immediately. Wait up to 2 polls before treating
+                # the lock as abandoned (a live holder writes the file in <1ms, so 2 full poll
+                # intervals absent means it is genuinely crashed/corrupt).
+                missing_owner_polls=$(( missing_owner_polls + 1 ))
+                if (( missing_owner_polls < 2 )); then
+                  echo "Lock dir present but owner file not yet written — waiting (poll ${missing_owner_polls}) — sleeping ${POLL_SECONDS}s …"
+                  sleep "${POLL_SECONDS}"
+                else
+                  echo "::warning::KMM build lock dir present but owner file absent after ${missing_owner_polls} polls — treating as abandoned/corrupt, stealing"
+                  rm -rf "${LOCK}"
+                  missing_owner_polls=0
+                  # Loop back to retry the acquire immediately
+                  continue
+                fi
+              fi
+            fi
+          done
+
+        elif [[ "${MODE}" == "release" ]]; then
+          if [[ -d "${LOCK}" && -f "${OWNER_FILE}" ]]; then
+            LOCK_RUN=$(grep '^GITHUB_RUN_ID=' "${OWNER_FILE}" 2>/dev/null | cut -d= -f2)
+            if [[ "${LOCK_RUN}" == "${GITHUB_RUN_ID}" ]]; then
+              rm -rf "${LOCK}"
+              echo "Released KMM build lock (run ${GITHUB_RUN_ID})"
+            else
+              echo "KMM build lock not owned by this run (owned by ${LOCK_RUN}, current ${GITHUB_RUN_ID}) — already released or stolen, skipping"
+            fi
+          else
+            echo "KMM build lock not owned by this run (lock directory absent or missing owner file) — already released or stolen, skipping"
+          fi
+          exit 0
+
+        else
+          echo "::error::Unknown mode '${MODE}'. Must be 'acquire' or 'release'."
+          exit 1
+        fi
