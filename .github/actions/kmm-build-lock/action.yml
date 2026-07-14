@@ -16,7 +16,10 @@ inputs:
   stale-minutes:
     description: >
       A lock older than this many minutes is treated as abandoned (crashed runner) and
-      stolen. Set just above the longest job timeout (180 min) so a live job is never stolen.
+      stolen. The default (200) covers most callers, but callers whose job timeout exceeds
+      the default MUST pass an explicit override set just above their timeout. The longest
+      current caller is iOS release.yml (timeout-minutes: 360), which passes stale-minutes:
+      '370'. Failing to override means a legitimately long build has its lock stolen mid-run.
     required: false
     default: '200'
   poll-seconds:
